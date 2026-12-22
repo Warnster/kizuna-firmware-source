@@ -1,0 +1,4 @@
+# The melonDS this engine is built from: unchanged upstream source, then the two patches in this folder.
+url https://github.com/melonDS-emu/melonDS
+commit 1e654443e4c0a54b40709c0208aa0eeba41e6142
+emsdk emscripten/emsdk@sha256:b65cf3fb6a6737d45401458342164e1e5a1f20b5917bc4dc6c445bae6a0f10c1

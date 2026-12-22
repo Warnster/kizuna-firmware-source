@@ -1,0 +1,44 @@
+diff --git a/src/GPU.cpp b/src/GPU.cpp
+index b695ee9..4bf9239 100644
+--- a/src/GPU.cpp
++++ b/src/GPU.cpp
+@@ -26,6 +26,9 @@
+ 
+ namespace melonDS
+ {
++// Kizuna viewer (live DS view): called at the start of each line, so the viewer can apply what the game wrote then.
++void (*g_KzLineHook)(GPU*, u32 line) = nullptr;
++
+ using Platform::Log;
+ using Platform::LogLevel;
+ 
+@@ -1248,6 +1251,7 @@ void GPU::StartScanline(u32 line) noexcept
+         VCount &= 0x1FF;
+     }
+ 
++    if (g_KzLineHook) g_KzLineHook(this, VCount);   // Kizuna viewer: apply writes the game made at this point of its frame
+     GPU2D_A.UpdateWindows(VCount);
+     GPU2D_B.UpdateWindows(VCount);
+ 
+diff --git a/src/GPU3D.cpp b/src/GPU3D.cpp
+index 3272a34..83c6d44 100644
+--- a/src/GPU3D.cpp
++++ b/src/GPU3D.cpp
+@@ -28,6 +28,9 @@
+ 
+ namespace melonDS
+ {
++// Kizuna viewer (live DS view): the geometry engine that only moves when the viewer feeds it.
++GPU3D* g_KzGxNoRun = nullptr;
++
+ using Platform::Log;
+ using Platform::LogLevel;
+ 
+@@ -2357,6 +2360,7 @@ void GPU3D::FinishWork(s32 cycles) noexcept
+ 
+ void GPU3D::Run() noexcept
+ {
++    if (this == g_KzGxNoRun) { Timestamp = NDS.ARM9Timestamp >> NDS.ARM9ClockShift; return; }   // Kizuna viewer: it runs this engine itself
+     if (!GeometryEnabled || FlushRequest ||
+         (CmdPIPE.IsEmpty() && !(GXStat & (1<<27))))
+     {
