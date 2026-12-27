@@ -7,6 +7,12 @@
 //
 //   dsv_init(); then for each packet: copy it to dsv_in() (1,024 bytes) and call dsv_push(length); then dsv_step() until it
 //   returns 0. 1 = a new picture is at dsv_picture(): 256 x 384 RGBA, top screen first.
+//   Sound (kizuna-ds-capture ADR 0003): dsv_sound(rate) at the browser's sample rate; then after each picture
+//   dsv_sound_take() samples (stereo, 16 bits, left first) are at dsv_sound_out(). dsv_sound(0) stops it again.
+//
+// The game's sound: the DS logs every write the game makes to the sound chip, and sends each sample (wave) the first time
+// a channel plays it. Here the writes go to melonDS's sound chip at the line they were made, a frame behind the picture
+// they came with (they arrive with the frame after), and the samples go where the game had them in main memory.
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -18,6 +24,7 @@
 #include "GPU.h"
 #include "GPU_Soft.h"
 #include "SPI_Firmware.h"
+#include "SPU.h"
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #define API extern "C" EMSCRIPTEN_KEEPALIVE
@@ -33,7 +40,7 @@ struct Ev { u32 addr, val; u8 size; };
 struct Op { u32 line; u8 kind; u32 a, b, c; std::vector<u32> data; };        // kind 0 register, 1 memory copy, 2 memory fill
 struct Group { std::vector<Ev> q3d; std::vector<Op> vis, vbl, pre, rows; u32 fc = 0; };   // what one frame of the game did
 struct Port { u32 port, val; };
-enum { DRAWN, MISSING, DAMAGED, SKIPPED, FRAME, NEEDSTART, RESTARTS, NSTAT };
+enum { DRAWN, MISSING, DAMAGED, SKIPPED, FRAME, NEEDSTART, RESTARTS, SNDGAPS, SNDLOST, SNDWAVES, NSTAT };
 
 std::unique_ptr<NDS> ds;
 std::vector<Ev> part; size_t packed; std::deque<Ev> q;                                       // 3D commands on their way to the 3D engine
@@ -45,6 +52,67 @@ std::vector<size_t> holes;                              // places in st where pa
 Group cur, prev; bool havePrev, resync, wait3D; u32 waited, lostWords, curV, curEarly, lastFrame; int lastSeq;
 u8 in[1024]; u32 picture[256 * 384]; u32 stat[NSTAT];
 u32 capturedAt = 0xFFFFFFF0u;                           // the picture number of the last frame with a display capture
+
+/* Sound. Times are lines of the game's frame count: frame * 263 + line - 192, so frame n starts at its vertical blank. */
+struct SndW { s64 at; u32 addr, val; u8 size; };
+std::deque<SndW> sndQ; std::vector<u32> sndMsg; int sndSeq = -1; bool sndIn = false;
+u32 sndFc = 0, sndLine = 0; double sndRate = 0;
+s16 sndOut[2 * 8192]; u32 sndN = 0;
+
+/* One message of the DS's sound stream, once all its words are here (dsi/redraw/kzsnd.c). */
+void SndMessage(const std::vector<u32>& m)
+{
+    u32 k = m[0] >> 24, n = m[0] & 0xFFFF;
+    if (k == 'S')                                       // writes: frame, line, lost, then key and value pairs
+    {
+        stat[SNDLOST] += m[3];
+        for (u32 j = 0; j < n; j++)
+        {
+            u32 key = m[4 + 2 * j], off = key & 0x3FF, size = (key >> 10) & 3;
+            if (off >= 0x120 || size == 3) continue;
+            sndQ.push_back({ (s64)m[1] * 263 + (key >> 12) - 192, 0x04000400 + off, m[5 + 2 * j], (u8)(1 << size) });
+        }
+    }
+    else if (k == 'U')                                  // the sound chip's registers, when the stream starts again
+        for (u32 j = 0; j < 72; j++) sndQ.push_back({ (s64)m[1] * 263 + m[2] - 192, 0x04000400 + 4 * j, m[3 + j], 4 });
+    else if (k == 'A')                                  // part of a sample: address, size, offset of this part, check
+    {
+        u32 at = (m[1] + m[3]) & ds->MainRAMMask & ~3u;
+        if (at + 4 * n <= ds->MainRAMMask + 1) memcpy(ds->MainRAM + at, &m[5], 4 * n);
+        if (!m[3]) stat[SNDWAVES]++;
+    }
+}
+u32 SndNeed(u32 h) { u32 k = h >> 24, n = h & 0xFFFF; return k == 'S' ? 4 + 2 * n : k == 'U' ? 75 : k == 'A' ? 5 + n : 0; }
+/* A 'D' record of mode 0xFD: three words of the sound stream, numbered, the first of a message marked. */
+void SndRecord(u32 h, const u32* p)
+{
+    int seq = h & 0x7FFF;
+    if (sndSeq >= 0 && seq != ((sndSeq + 1) & 0x7FFF)) { stat[SNDGAPS]++; sndIn = false; }
+    sndSeq = seq;
+    if (h & 0x8000) { sndMsg.clear(); sndIn = true; }
+    if (!sndIn) return;
+    sndMsg.insert(sndMsg.end(), p, p + 3);
+    u32 want = SndNeed(sndMsg[0]);
+    if (!want || want > 4 + 2 * 4096) { sndIn = false; return; }
+    if (sndMsg.size() >= want) { SndMessage(sndMsg); sndIn = false; }
+}
+/* Plays the writes due by now: during the picture of frame n, the game's frame n - 1, which came in with frame n. */
+void SndRun()
+{
+    s64 now = ((s64)sndFc - 1) * 263 + sndLine++;
+    while (!sndQ.empty() && sndQ.front().at <= now)
+    {
+        const SndW& w = sndQ.front();
+        if (w.size == 4) ds->SPU.Write32(w.addr, w.val); else if (w.size == 2) ds->SPU.Write16(w.addr, (u16)w.val); else ds->SPU.Write8(w.addr, (u8)w.val);
+        sndQ.pop_front();
+    }
+    if (sndQ.size() > 200000) sndQ.clear();             // nothing has been drawn for a long time
+}
+void SndTake()                                          // the sound of the frame just run
+{
+    if (!sndRate) { s16 skip[2 * 2048]; while (ds->SPU.ReadOutput(skip, 2048) == 2048) {} return; }
+    sndN += ds->SPU.ReadOutput(sndOut + 2 * sndN, 8192 - sndN);
+}
 
 bool Is3D(u32 a) { return (a >= 0x04000060 && a < 0x04000064) || (a >= 0x04000320 && a < 0x040006A4); }
 bool IsDisplayReg(u32 a)
@@ -67,6 +135,7 @@ void LineHook(GPU* g, u32 line)
 {
     if (g != &ds->GPU) return;
     if (g->CaptureEnable) capturedAt = stat[DRAWN];
+    SndRun();
     while (lineNext < lineQ.size() && (int)lineQ[lineNext].line + 1 <= (int)line) Apply(lineQ[lineNext++]);
 }
 void Pump()                                             // feeds the 3D engine up to the end of its frame
@@ -170,11 +239,11 @@ void Draw(Group g)
         g.vis = std::move(m);
     }
     lineQ = std::move(g.vis); for (auto& o : prev.vbl) lineQ.push_back(std::move(o)); prev.vbl.clear();
-    lineNext = 0; ds->RunFrame();
+    lineNext = 0; sndFc = g.fc; sndLine = 0; ds->RunFrame(); SndTake();
     for (int extra = 0; extra < 4; extra++)             // a missed frame mark: more than one 3D frame in this group
     {
         if (std::none_of(q.begin(), q.end(), [](const Ev& e) { return e.addr == 0x04000540; })) break;
-        Pump(); ds->RunFrame();
+        Pump(); ds->RunFrame(); SndTake();
     }
     while (lineNext < lineQ.size()) Apply(lineQ[lineNext++]);
     lineQ.clear(); lineNext = 0;
@@ -242,6 +311,7 @@ bool Record(const u32* r, u32 n)
         break;
     }
     case 'V': curV = h & 0x3FF; curEarly = (h >> 10) & 1; break;
+    case 'D': if (((h >> 16) & 0xFF) == 0xFD) SndRecord(h, p); break;
     }
     return true;
 }
@@ -261,7 +331,7 @@ void Broken()
 API void dsv_reset()
 {
     melonDS::g_KzGxNoRun = nullptr; melonDS::g_KzLineHook = nullptr;
-    NDSArgs args {}; args.Firmware = Firmware(0); args.JIT = std::nullopt;
+    NDSArgs args {}; args.Firmware = Firmware(0); args.JIT = std::nullopt; if (sndRate) args.OutputSampleRate = sndRate;
     ds = std::make_unique<NDS>(std::move(args), nullptr);
     ds->SetRenderer(std::make_unique<SoftRenderer>(*ds));
     ds->Reset(); ds->Start();
@@ -271,6 +341,8 @@ API void dsv_reset()
 #ifndef DSV_NO_HALT
     ds->ARM9.Halt(1); ds->ARM7.Halt(1);
 #endif
+    ds->SPU.SetPowerCnt(1);                             // the sound chip's power (POWCNT2), which only the halted ARM7 would set
+    ds->SPU.SetApplyBias(false);                        // as a DSi plays a DS game: no SOUNDBIAS offset (an unset one would clip)
     melonDS::g_KzGxNoRun = &ds->GPU.GPU3D;              // the 3D engine only moves when we feed it
     melonDS::g_KzLineHook = LineHook;
     q.clear(); part.clear(); lineQ.clear(); lineNext = 0; lists.clear(); st.clear(); at = 0; holes.clear(); cur = Group(); prev = Group();
@@ -278,6 +350,7 @@ API void dsv_reset()
     pieces.assign(4096, std::vector<u32>(64));
     havePrev = resync = wait3D = false; capturedAt = 0xFFFFFFF0u; curV = 0xFFFF; curEarly = waited = lostWords = 0; lastFrame = 0; lastSeq = -1;
     memset(stat, 0, sizeof stat); memset(picture, 0, sizeof picture);
+    sndQ.clear(); sndMsg.clear(); sndSeq = -1; sndIn = false; sndN = 0;
 }
 API u8* dsv_in() { return in; }
 API u32* dsv_picture() { return picture; }
@@ -344,3 +417,6 @@ API int dsv_step()
     }
 }
 API void dsv_init() { dsv_reset(); }
+API void dsv_sound(double rate) { sndRate = rate > 8000 && rate < 200000 ? rate : 0; if (ds) ds->SPU.SetOutputSampleRate(sndRate ? sndRate : 48000); sndN = 0; }
+API s16* dsv_sound_out() { return sndOut; }
+API u32 dsv_sound_take() { u32 n = sndN; sndN = 0; return n; }

@@ -27,5 +27,5 @@ core="ARCodeFile ARDatabaseDAT AREngine ARM ARMInterpreter ARMInterpreter_ALU AR
   echo "em++ -std=gnu++20 $F -I. -c Platform.cpp -o /tmp/m/Platform.o"
   echo "em++ -std=gnu++20 $F -c /in/dsview.cpp -o /tmp/m/dsview.o"
 } | xargs -P 4 -I{} sh -c "{}"
-em++ -O3 -msimd128 *.o -o /out/dsview.js --no-entry -sMODULARIZE -sEXPORT_ES6 -sENVIRONMENT=web,worker,node -sALLOW_MEMORY_GROWTH -sINITIAL_MEMORY=96MB -sSTACK_SIZE=1MB -sFILESYSTEM=0 -sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAPU32
+em++ -O3 -msimd128 *.o -o /out/dsview.js --no-entry -sMODULARIZE -sEXPORT_ES6 -sENVIRONMENT=web,worker,node -sALLOW_MEMORY_GROWTH -sINITIAL_MEMORY=96MB -sSTACK_SIZE=1MB -sFILESYSTEM=0 -sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAP16,HEAPU32
 ls -l /out/dsview.js /out/dsview.wasm; emcc --version | head -1'
