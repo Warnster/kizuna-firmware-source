@@ -54,10 +54,66 @@ u8 in[1024]; u32 picture[256 * 384]; u32 stat[NSTAT];
 u32 capturedAt = 0xFFFFFFF0u;                           // the picture number of the last frame with a display capture
 
 /* Sound. Times are lines of the game's frame count: frame * 263 + line - 192, so frame n starts at its vertical blank. */
-struct SndW { s64 at; u32 addr, val; u8 size; };
+struct SndW { s64 at; u32 addr, val; u8 size; u32 frame; };     // frame: of the half of the log it came in
+std::deque<SndW> sndRing;                               // words of streamed sound's rings ('R'), written into memory at their line
 std::deque<SndW> sndQ; std::vector<u32> sndMsg; int sndSeq = -1; bool sndIn = false;
 u32 sndFc = 0, sndLine = 0; double sndRate = 0;
-s16 sndOut[2 * 8192]; u32 sndN = 0;
+s16 sndOut[2 * 16384]; u32 sndN = 0;
+
+/* The sound chip's channels, which melonDS keeps private: a member pointer taken in an explicit instantiation, which
+ * C++ allows (no change to melonDS). */
+using SndChans = std::array<melonDS::SPUChannel, 16> melonDS::SPU::*;
+SndChans SndChansOf();
+template<SndChans P> struct SndChansTaker { friend SndChans SndChansOf() { return P; } };
+template struct SndChansTaker<&melonDS::SPU::Channels>;
+
+/* A sample often comes after the write that starts its note (the DS sends it in parts while the note plays; at 740 KB/s
+ * a big one is complete up to 0.8 s later, kizuna-ds-capture#173). The chip has by then read the old contents of that
+ * memory: its read-ahead words, and for ADPCM the start value and step from the first word, from which the whole note
+ * decodes. So when a part lands in what a playing channel reads, that channel is set as if the sample had been there
+ * from the note's start: its read-ahead read again, and an ADPCM channel's value and step decoded again from the
+ * start to where it is. The note keeps its timing. A loop gives the same values at the same place on every pass. */
+void SndLate(u32 at, u32 len)
+{
+    auto& chans = ds->SPU.*SndChansOf();
+    const u8* ram = ds->MainRAM; u32 mask = ds->MainRAMMask;
+    for (melonDS::SPUChannel& c : chans)
+    {
+        u32 type = (c.Cnt >> 29) & 3, total = c.LoopPos + c.Length;
+        if (!(c.Cnt & (1u << 31)) || c.KeyOn || type == 3 || total < 16 || (c.SrcAddr >> 24) != 2) continue;
+        u32 src = c.SrcAddr & mask;
+        if (at >= src + total || at + len <= src) continue;
+        auto rd32 = [&](u32 off) { u32 v; memcpy(&v, ram + ((src + off) & mask), 4); return v; };
+        // the read-ahead: word j back from the next one holds offset FIFOReadOffset - 4(j + 1), unless the read-ahead
+        // has already gone round the loop (it is then behind where the channel plays), where those below the loop's
+        // start are the sample's last words
+        s32 playing = c.Pos < 0 ? 0 : type == 0 ? c.Pos : type == 1 ? 2 * c.Pos : c.Pos >> 1;
+        bool round = (s32)c.FIFOReadOffset < playing;
+        for (u32 j = 0; j < 8; j++)
+        {
+            s32 off = (s32)c.FIFOReadOffset - 4 * (s32)(j + 1);
+            if (round && off < (s32)c.LoopPos) off += total - c.LoopPos;
+            if (off >= 0 && off < (s32)total) c.FIFO[(c.FIFOWritePos - 1 - j) & 7] = rd32(off);
+        }
+        if (type != 2 || c.Pos < 0) continue;
+        u32 head = rd32(0);
+        s32 val = (s16)(head & 0xFFFF), idx = (head >> 16) & 0x7F; if (idx > 88) idx = 88;
+        s32 valLoop = val, idxLoop = idx; u8 byte = 0;
+        for (s32 p = 8; p <= c.Pos; p++)                // as melonDS's NextSample_ADPCM, without the loop's jump
+        {
+            byte = ram[(src + (p >> 1)) & mask]; if (p & 1) byte >>= 4;
+            u16 t = melonDS::SPUChannel::ADPCMTable[idx], diff = t >> 3;
+            if (byte & 1) diff += t >> 2;
+            if (byte & 2) diff += t >> 1;
+            if (byte & 4) diff += t;
+            if (byte & 8) { val -= diff; if (val < -0x7FFF) val = -0x7FFF; } else { val += diff; if (val > 0x7FFF) val = 0x7FFF; }
+            idx += melonDS::SPUChannel::ADPCMIndexTable[byte & 7]; if (idx < 0) idx = 0; else if (idx > 88) idx = 88;
+            if (p == (s32)(c.LoopPos << 1)) { valLoop = val; idxLoop = idx; }
+        }
+        c.ADPCMVal = val; c.ADPCMIndex = idx; c.ADPCMValLoop = valLoop; c.ADPCMIndexLoop = idxLoop; c.ADPCMCurByte = byte;
+        if (c.Pos >= 8) c.CurSample = (s16)val;
+    }
+}
 
 /* One message of the DS's sound stream, once all its words are here (dsi/redraw/kzsnd.c). */
 void SndMessage(const std::vector<u32>& m)
@@ -70,19 +126,24 @@ void SndMessage(const std::vector<u32>& m)
         {
             u32 key = m[4 + 2 * j], off = key & 0x3FF, size = (key >> 10) & 3;
             if (off >= 0x120 || size == 3) continue;
-            sndQ.push_back({ (s64)m[1] * 263 + (key >> 12) - 192, 0x04000400 + off, m[5 + 2 * j], (u8)(1 << size) });
+            sndQ.push_back({ (s64)m[1] * 263 + (key >> 12) - 192, 0x04000400 + off, m[5 + 2 * j], (u8)(1 << size), m[1] });
         }
     }
     else if (k == 'U')                                  // the sound chip's registers, when the stream starts again
-        for (u32 j = 0; j < 72; j++) sndQ.push_back({ (s64)m[1] * 263 + m[2] - 192, 0x04000400 + 4 * j, m[3 + j], 4 });
+        for (u32 j = 0; j < 72; j++) sndQ.push_back({ (s64)m[1] * 263 + m[2] - 192, 0x04000400 + 4 * j, m[3 + j], 4, m[1] });
+    else if (k == 'R')                                  // part of a streamed sound's ring, read by the DS at a line: the
+    {                                                   // game rewrites the ring soon after it plays, so not before then
+        s64 when = (s64)m[1] * 263 + m[2] - 192;
+        for (u32 j = 0; j < n; j++) sndRing.push_back({ when, m[3] + 4 * j, m[4 + j], 0, m[1] });
+    }
     else if (k == 'A')                                  // part of a sample: address, size, offset of this part, check
     {
         u32 at = (m[1] + m[3]) & ds->MainRAMMask & ~3u;
-        if (at + 4 * n <= ds->MainRAMMask + 1) memcpy(ds->MainRAM + at, &m[5], 4 * n);
+        if (at + 4 * n <= ds->MainRAMMask + 1) { memcpy(ds->MainRAM + at, &m[5], 4 * n); SndLate(at, 4 * n); }
         if (!m[3]) stat[SNDWAVES]++;
     }
 }
-u32 SndNeed(u32 h) { u32 k = h >> 24, n = h & 0xFFFF; return k == 'S' ? 4 + 2 * n : k == 'U' ? 75 : k == 'A' ? 5 + n : 0; }
+u32 SndNeed(u32 h) { u32 k = h >> 24, n = h & 0xFFFF; return k == 'S' ? 4 + 2 * n : k == 'U' ? 75 : k == 'A' ? 5 + n : k == 'R' ? 4 + n : 0; }
 /* A 'D' record of mode 0xFD: three words of the sound stream, numbered, the first of a message marked. */
 void SndRecord(u32 h, const u32* p)
 {
@@ -96,17 +157,25 @@ void SndRecord(u32 h, const u32* p)
     if (!want || want > 4 + 2 * 4096) { sndIn = false; return; }
     if (sndMsg.size() >= want) { SndMessage(sndMsg); sndIn = false; }
 }
-/* Plays the writes due by now: during the picture of frame n, the game's frame n - 1, which came in with frame n. */
+/* Plays the writes due by now: during the picture of frame n, the game's frame n - 1, which came in with frame n (the
+ * writes of frame n wait for the next picture, even when they are here already). */
 void SndRun()
 {
     s64 now = ((s64)sndFc - 1) * 263 + sndLine++;
-    while (!sndQ.empty() && sndQ.front().at <= now)
+    while (!sndQ.empty() && sndQ.front().at <= now && sndQ.front().frame < sndFc)
     {
         const SndW& w = sndQ.front();
         if (w.size == 4) ds->SPU.Write32(w.addr, w.val); else if (w.size == 2) ds->SPU.Write16(w.addr, (u16)w.val); else ds->SPU.Write8(w.addr, (u8)w.val);
         sndQ.pop_front();
     }
+    while (!sndRing.empty() && sndRing.front().at <= now && sndRing.front().frame < sndFc)
+    {
+        const SndW& w = sndRing.front(); u32 at = w.addr & ds->MainRAMMask & ~3u;
+        memcpy(ds->MainRAM + at, &w.val, 4);
+        sndRing.pop_front();
+    }
     if (sndQ.size() > 200000) sndQ.clear();             // nothing has been drawn for a long time
+    if (sndRing.size() > 200000) sndRing.clear();
 }
 void SndTake()                                          // the sound of the frame just run
 {
@@ -177,6 +246,13 @@ u32 Need(u32 h)
 bool FrameMark(size_t i, bool any = false)
 {
     if (st[i] != 0x46000000u || (!any && lastFrame && st[i + 1] - lastFrame - 1 > 36000) || st[i + 1] >= 0x01000000u) return false;
+    for (int n = 0; n < 8 && i < st.size(); n++) { u32 k = Need(st[i]); if (!k) return false; i += k; }
+    return true;
+}
+/* The DS's 'resend starts' mark ('D' 0xFE, 0: sent when a page connects in the middle of a game), with records behind it
+ * that make sense. */
+bool ResendMark(size_t i)
+{
     for (int n = 0; n < 8 && i < st.size(); n++) { u32 k = Need(st[i]); if (!k) return false; i += k; }
     return true;
 }
@@ -341,6 +417,10 @@ API void dsv_reset()
 #ifndef DSV_NO_HALT
     ds->ARM9.Halt(1); ds->ARM7.Halt(1);
 #endif
+    // Both screen engines on, as in a running game. melonDS ignores palette and sprite-table writes to an engine that is off,
+    // and a page that joins in the middle gets the game's power setting only after the palettes: they were lost, so text
+    // boxes stayed black and a screen stayed blank until the game changed them (kizuna-ds-capture#151).
+    ds->ARM9Write16(0x04000304, 0x820F);
     ds->SPU.SetPowerCnt(1);                             // the sound chip's power (POWCNT2), which only the halted ARM7 would set
     ds->SPU.SetApplyBias(false);                        // as a DSi plays a DS game: no SOUNDBIAS offset (an unset one would clip)
     melonDS::g_KzGxNoRun = &ds->GPU.GPU3D;              // the 3D engine only moves when we feed it
@@ -350,7 +430,7 @@ API void dsv_reset()
     pieces.assign(4096, std::vector<u32>(64));
     havePrev = resync = wait3D = false; capturedAt = 0xFFFFFFF0u; curV = 0xFFFF; curEarly = waited = lostWords = 0; lastFrame = 0; lastSeq = -1;
     memset(stat, 0, sizeof stat); memset(picture, 0, sizeof picture);
-    sndQ.clear(); sndMsg.clear(); sndSeq = -1; sndIn = false; sndN = 0;
+    sndQ.clear(); sndRing.clear(); sndMsg.clear(); sndSeq = -1; sndIn = false; sndN = 0;
 }
 API u8* dsv_in() { return in; }
 API u32* dsv_picture() { return picture; }
@@ -381,7 +461,10 @@ API int dsv_step()
         {
             // look a little ahead: the check of a frame mark wants to see what follows it
             size_t from = at;
-            while (at + 2 <= end && !(st[at] == 0x46000000u && at + 64 <= end && (FrameMark(at) || Earlier(at))) && !(st[at] == 0x46000000u && at + 64 > end)) at++;
+            // ... or at the DS's 'resend starts' mark, when a page joins in the middle (seen before any frame mark): the resend
+            // begins with the screen settings, which come before its first frame mark (kizuna-ds-capture#151)
+            while (at + 2 <= end && !(st[at] == 0x46000000u && at + 64 <= end && (FrameMark(at) || Earlier(at))) && !(st[at] == 0x46000000u && at + 64 > end)
+                   && !(!lastFrame && st[at] == 0x44FE0000u && at + 64 <= end && ResendMark(at))) at++;
             if ((lostWords += at - from) > 60000) lastFrame = 0;         // about a second: the number we go by may be the damaged one
             bool more = at + 64 > end;
             if (more && holes.empty()) return 0;
@@ -392,6 +475,7 @@ API int dsv_step()
                 for (auto& x : h) x -= at;
                 Restart(); st = std::move(rest); holes = std::move(h); lastSeq = seq; resync = true; stat[NEEDSTART] = 1; continue;
             }
+            if (st[at] == 0x44FE0000u) { resync = false; lostWords = 0; continue; }   // take all of the resend, from its mark on
             resync = false; lostWords = 0; lastFrame = st[at + 1]; at += 2; continue;
         }
         u32 n = at < end ? Need(st[at]) : 1;

@@ -33,6 +33,7 @@ Released versions are tagged (`ds-live-view-1`, …). The `dsview.wasm` of each 
 |---|---|---|
 | `ds-live-view-1` | `053f108f53e34212e3e9d619684b72e48927b8a8ff6ebf8bf29b10a878edf5b6` | first release: both screens |
 | `ds-live-view-2` | `18f0edee62d6d978024152f35d75c055927b4a122b8a6935a662e141411b4f69` | the game's sound (`sound.js`, sound in `engine/dsview.cpp`) |
+| `ds-live-view-3` | `7b688198080678bac88f965afe2df98596bdabd134410477792ae473a122c938` | Kizuna capture 1.0: streamed sound, samples that arrive late, a page that joins in the middle of a game, the Record button's sound, messages when the picture is behind |
 
 Comments in the code mention Kizuna's own design notes and issues; those are not public and not needed to build or
 change it.

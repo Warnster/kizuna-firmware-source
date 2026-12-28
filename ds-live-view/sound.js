@@ -7,7 +7,7 @@
 // (counted as a gap); if it grows past BUFFER_MS + SLACK_MS (the DS's clock is a little faster or slower than the
 // computer's), its oldest sound is left out.
 
-export const BUFFER_MS = 200, SLACK_MS = 100;   // 200: one gap in 3 minutes of Diamond over emulated USB (kizuna-ds-capture#135)
+export const BUFFER_MS = 150, SLACK_MS = 100;   // 150, fixed (owner, 28 Dec: less delay than 200; a buffer that grows and shrinks was dropped, #162). Black, White, Black 2 and White 2 send in bursts: in emulator plays 100 ran dry 17 to 25 times a minute, 200 about 4 to 7
 
 const WORKLET = `
 class DsSound extends AudioWorkletProcessor {
@@ -55,7 +55,7 @@ export async function startSound(bufferMs = BUFFER_MS) {
   const rate = ctx.sampleRate, target = Math.round(rate * bufferMs / 1000), most = Math.round(rate * (bufferMs + SLACK_MS) / 1000);
   const node = new AudioWorkletNode(ctx, 'ds-sound', { outputChannelCount: [2], processorOptions: { target, most } });
   const gain = ctx.createGain(); node.connect(gain).connect(ctx.destination);
-  let pushed = 0, heard = { played: 0, at: 0, playing: false, gaps: 0, buffered: 0 };
+  let pushed = 0, rec = null, heard = { played: 0, at: 0, playing: false, gaps: 0, buffered: 0 };
   node.port.onmessage = ({ data }) => { heard = { ...data, at: performance.now() }; };
   if (ctx.state !== 'running') await ctx.resume();
   return {
@@ -68,6 +68,8 @@ export async function startSound(bufferMs = BUFFER_MS) {
     now() { return heard.playing ? heard.played + (performance.now() - heard.at) * rate / 1000 : heard.played; },
     flush() { node.port.postMessage({ flush: true }); },
     volume(v) { gain.gain.value = v; },
+    /** The game's sound as a MediaStream (for the Record button), before the page's volume and mute. */
+    stream() { if (!rec) { rec = ctx.createMediaStreamDestination(); node.connect(rec); } return rec.stream; },
     stats() { return { gaps: heard.gaps, bufferedMs: Math.round(heard.buffered * 1000 / rate) }; },
     close() { ctx.close(); },
   };

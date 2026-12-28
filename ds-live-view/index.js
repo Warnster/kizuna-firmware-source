@@ -8,33 +8,50 @@
 //   await view.sound(on)   the game's sound on or off; turn it on from a click (browsers play nothing before one). While it
 //                          is on, each picture is shown when its sound is heard: sound.js BUFFER_MS later than without
 //   view.volume(v)         0 to 1
+//   view.soundStream()     the game's sound as a MediaStream (Record button), or null while sound is off
 //   view.close()
 //   onStatus({ state: 'waiting' | 'live' | 'held' | 'error', fps, lost, message, sound }), once a second; sound is null
 //   or { gaps, bufferedMs, lost } (gaps: times the sound ran dry; lost: sound writes lost on the DS or on the way)
 
-const LATE = 'Joined in the middle. The picture comes right when the game loads a new screen or track, or when you restart the game.';
+const LATE = 'Getting the whole picture from your DS. This takes a few seconds.';
 const QUIET = 'Nothing is coming from the DS. Check the cable, and that the DS is open and the game is running.';
-const SLOW = 'This computer cannot keep up, so the picture is behind the game. Close other programs or tabs.';
+const SLOW = 'The picture is running behind the game in this scene. It catches up by itself.';
+const SLOW_LONG = ' If it keeps happening, closing other programs or tabs can help.';     // after SLOW_LONG_MS behind (owner, #158)
+const SLOW_LONG_MS = 20000;
+// Chrome slows a page down while its window is hidden or covered, unless it plays sound (#158): shown instead of SLOW when the
+// page was hidden at some point in the last HIDDEN_MS, which is also when the customer looks at it again and it is catching up.
+const HIDDEN = 'Chrome slows this page down while its window is hidden or covered. Keep it in view.';
+const HIDDEN_MS = 30000;
 const BROKEN = 'The live picture stopped. Reload the page, then restart the game.';
 
 /* Opt-in only, for finding faults (kizuna-ds-capture#33): with ?dsrec in the page's address every packet is kept, as
- * u16 length + packet (the .ef of tools/redraw_record.py), and a link under the screens saves them. Nothing is sent anywhere. */
+ * u16 length + packet (the .ef of tools/redraw_record.py), and a link under the screens saves them. Nothing is sent anywhere.
+ * A second link saves the timing (#158) as JSON: `arrived`, each packet's arrival in ms since the first one (same order as the
+ * .ef), and `seconds`, one row a second: t (s), behind and waitMax (ms a packet waited in the worker: the last one, the
+ * longest), busy (ms the engine worked), packets, gap (longest ms between two packets here), hidden, sound, message. */
 function startRecording(bottom) {
   if (typeof location === 'undefined' || !new URLSearchParams(location.search).has('dsrec')) return null;
-  const parts = []; let bytes = 0, count = 0;
-  const a = document.createElement('a'); a.href = '#'; a.style.cssText = 'display:block;margin:6px 0;font-size:13px';
+  const parts = [], arrived = [], seconds = []; let bytes = 0, count = 0, first = 0;
+  const link = () => { const a = document.createElement('a'); a.href = '#'; a.style.cssText = 'display:block;margin:6px 0;font-size:13px'; return a; };
+  const a = link(), b = link(); b.textContent = 'Save DS timing';
   const label = () => { a.textContent = `Save DS recording (${count} packets, ${(bytes / 1048576).toFixed(1)} MB)`; };
   label(); setInterval(label, 1000);
-  a.onclick = (e) => {
-    e.preventDefault();
+  const save = (blob, ext) => {
     const t = new Date(), n = (x) => String(x).padStart(2, '0');
-    const url = URL.createObjectURL(new Blob(parts, { type: 'application/octet-stream' }));
-    const d = document.createElement('a'); d.href = url;
-    d.download = `kizuna-dsrec-${t.getFullYear()}${n(t.getMonth() + 1)}${n(t.getDate())}-${n(t.getHours())}${n(t.getMinutes())}${n(t.getSeconds())}.ef`;
+    const url = URL.createObjectURL(blob), d = document.createElement('a'); d.href = url;
+    d.download = `kizuna-dsrec-${t.getFullYear()}${n(t.getMonth() + 1)}${n(t.getDate())}-${n(t.getHours())}${n(t.getMinutes())}${n(t.getSeconds())}.${ext}`;
     d.click(); setTimeout(() => URL.revokeObjectURL(url), 60000);
   };
-  (bottom.parentElement || bottom).after(a);
-  return { add(p) { const h = new Uint8Array(2); h[0] = p.length & 255; h[1] = p.length >> 8; parts.push(h, p.slice()); bytes += 2 + p.length; count++; } };
+  a.onclick = (e) => { e.preventDefault(); save(new Blob(parts, { type: 'application/octet-stream' }), 'ef'); };
+  b.onclick = (e) => { e.preventDefault(); save(new Blob([JSON.stringify({ arrived, seconds })], { type: 'application/json' }), 'json'); };
+  (bottom.parentElement || bottom).after(a, b);
+  return {
+    add(p, at) {
+      const h = new Uint8Array(2); h[0] = p.length & 255; h[1] = p.length >> 8; parts.push(h, p.slice()); bytes += 2 + p.length; count++;
+      first ||= at; arrived.push(Math.round((at - first) * 10) / 10);
+    },
+    second(row) { seconds.push(row); },
+  };
 }
 
 import { startSound } from './sound.js';
@@ -42,7 +59,7 @@ import { startSound } from './sound.js';
 export async function createDsView({ top, bottom, onStatus = () => {} }) {
   const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
   const screens = [top, bottom].map(c => { c.width = 256; c.height = 192; return c.getContext('2d'); });
-  let newest = null, raf = 0, closed = false, failed = false, started = 0, last = 0, stats = null;
+  let newest = null, raf = 0, closed = false, failed = false, started = 0, last = 0, stats = null, slowSince = 0, gap = 0, said = '', hiddenAt = 0;
   let snd = null, held = [];                    // with sound on: pictures waiting for their sound to be heard
   const rec = startRecording(bottom);
 
@@ -54,7 +71,12 @@ export async function createDsView({ top, bottom, onStatus = () => {} }) {
   worker.onerror = e => { failed = true; console.error('ds-render', e.message); tell(); };
   worker.onmessage = ({ data }) => {
     if (data.error) { failed = true; console.error('ds-render', data.error); tell(); return; }
-    if (data.stats) { stats = data.stats; return; }
+    if (data.stats) {
+      stats = data.stats;
+      if (rec) rec.second({ t: Math.round((performance.now() - started) / 100) / 10, behind: Math.round(stats.behind), waitMax: stats.waitMax,
+        busy: stats.busy, packets: stats.packets, gap: Math.round(gap), hidden: document.hidden, sound: !!snd, message: said.slice(0, 16) });
+      gap = 0; return;
+    }
     if (snd) {
       held.push({ picture: data.picture, first: data.sound ? snd.push(data.sound) : snd.end() });
       if (held.length > 120) { const o = held.shift(); worker.postMessage({ back: o.picture }, [o.picture]); }   // sound stopped
@@ -83,7 +105,10 @@ export async function createDsView({ top, bottom, onStatus = () => {} }) {
   }
 
   let shown = 0;
+  const seenHidden = () => { if (document.hidden) hiddenAt = performance.now(); };
+  document.addEventListener('visibilitychange', seenHidden);
   function tell() {
+    seenHidden();
     const now = performance.now(), fps = stats ? stats.drawn - shown : 0; if (stats) shown = stats.drawn;
     let state = 'live', message = '';
     if (failed) { state = 'error'; message = BROKEN; }
@@ -91,7 +116,11 @@ export async function createDsView({ top, bottom, onStatus = () => {} }) {
     else if (now - last > 3000) { state = 'held'; message = QUIET; }
     else if (!stats || !stats.drawn) state = 'waiting';
     else if (stats.late) { state = 'held'; message = LATE; }
-    else if (stats.behind > 1000) message = SLOW;
+    else if (stats.behind > 1000) message = hiddenAt && now - hiddenAt < HIDDEN_MS ? HIDDEN : SLOW;
+    if (message !== SLOW) slowSince = 0;
+    else if (!slowSince) slowSince = now;
+    else if (now - slowSince >= SLOW_LONG_MS) message = SLOW + SLOW_LONG;
+    said = message;
     const sound = snd ? { ...snd.stats(), lost: stats ? stats.soundGaps + stats.soundLost : 0 } : null;
     onStatus({ state, fps: Math.max(0, fps), lost: stats ? stats.missing + stats.damaged : 0, message, sound });
   }
@@ -100,9 +129,10 @@ export async function createDsView({ top, bottom, onStatus = () => {} }) {
   return {
     packet(u8) {
       if (closed || failed) return;
-      last = performance.now(); started ||= last;
+      const now = performance.now(); if (last && now - last > gap) gap = now - last;
+      last = now; started ||= last;
       const p = u8.slice();
-      if (rec) rec.add(p);
+      if (rec) rec.add(p, now);
       worker.postMessage({ packet: p, at: performance.timeOrigin + last }, [p.buffer]);
     },
     line() {},                          // the packets' own numbers already show what was lost
@@ -114,6 +144,7 @@ export async function createDsView({ top, bottom, onStatus = () => {} }) {
       if (held.length) { newest = held.pop().picture; held = []; if (!raf) raf = requestAnimationFrame(draw); }
     },
     volume(v) { if (snd) snd.volume(v); },
-    close() { closed = true; clearInterval(timer); cancelAnimationFrame(raf); worker.terminate(); if (snd) snd.close(); },
+    soundStream() { return snd ? snd.stream() : null; },
+    close() { closed = true; clearInterval(timer); document.removeEventListener('visibilitychange', seenHidden); cancelAnimationFrame(raf); worker.terminate(); if (snd) snd.close(); },
   };
 }
