@@ -1,7 +1,0 @@
-Live DS view (Kizuna capture setup page)
-Copyright (C) 2026 Kizuna. Licensed under the GNU General Public License, version 3 or later (LICENSE).
-
-Contains melonDS (https://github.com/melonDS-emu/melonDS), Copyright melonDS team and contributors,
-licensed under the GNU General Public License, version 3 or later, changed by Kizuna in December 2026 as
-engine/melonds-viewer-hooks.patch and engine/melonds-clip-bounds.patch describe. melonDS itself includes code under
-other licences (its own source tree lists them).
